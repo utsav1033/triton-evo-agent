@@ -1,4 +1,4 @@
-"""Gen 3 Split-K W4A16 GEMV/GEMM: SPLIT_K=16/32, low-register BLOCK_K=32/64, coalesced interleave."""
+"""Gen 4 Split-K W4A16 GEMV/GEMM: zero-barrier epilogue, BLOCK_K=128/256, full-SM reducer."""
 
 import torch
 import triton
@@ -7,10 +7,11 @@ import triton.language as tl
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 16}, num_warps=2, num_stages=2),
-        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_K": 64, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 128, "BLOCK_NP": 8}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 128, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 256, "BLOCK_NP": 8}, num_warps=4, num_stages=1),
+        triton.Config({"BLOCK_K": 256, "BLOCK_NP": 16}, num_warps=8, num_stages=1),
     ],
     key=["K", "N_packed"],
 )
@@ -77,17 +78,15 @@ def _w4a16_splitk_kernel(
         acc7 += tl.sum((qw >> 28).to(tl.float32) * x_col, axis=0)
 
     zp_bias = 8.0 * sum_x
-    r0, r1 = acc0 - zp_bias, acc1 - zp_bias
-    r2, r3 = acc2 - zp_bias, acc3 - zp_bias
-    r4, r5 = acc4 - zp_bias, acc5 - zp_bias
-    r6, r7 = acc6 - zp_bias, acc7 - zp_bias
-
-    q0246 = tl.interleave(tl.interleave(r0, r4), tl.interleave(r2, r6))
-    q1357 = tl.interleave(tl.interleave(r1, r5), tl.interleave(r3, r7))
-    out_vec = tl.interleave(q0246, q1357)
-
-    n_offs = pid_n * (BLOCK_NP * 8) + tl.arange(0, BLOCK_NP * 8)
-    tl.store(Partial_ptr + pid_k * stride_pk + pid_m * stride_pm + n_offs, out_vec, mask=n_offs < N)
+    p_base = Partial_ptr + pid_k * stride_pk + pid_m * stride_pm + np_offs * 8
+    tl.store(p_base + 0, acc0 - zp_bias, mask=np_mask)
+    tl.store(p_base + 1, acc1 - zp_bias, mask=np_mask)
+    tl.store(p_base + 2, acc2 - zp_bias, mask=np_mask)
+    tl.store(p_base + 3, acc3 - zp_bias, mask=np_mask)
+    tl.store(p_base + 4, acc4 - zp_bias, mask=np_mask)
+    tl.store(p_base + 5, acc5 - zp_bias, mask=np_mask)
+    tl.store(p_base + 6, acc6 - zp_bias, mask=np_mask)
+    tl.store(p_base + 7, acc7 - zp_bias, mask=np_mask)
 
 
 @triton.jit
@@ -127,7 +126,6 @@ def w4a16(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor) -> torch
     N_packed = qweight.shape[1]
     N = N_packed * 8
 
-    # High Split-K (16) maximizes SM occupancy for M=1 GEMV while keeping K/SPLIT_K=256 aligned.
     split_k = 16 if M <= 2 else (8 if M <= 8 else 4)
     partial = torch.empty((split_k, M, N), device=x.device, dtype=torch.float32)
     out = torch.empty((M, N), device=x.device, dtype=x.dtype)
@@ -137,9 +135,10 @@ def w4a16(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor) -> torch
         x.stride(0), qweight.stride(0), partial.stride(0), partial.stride(1),
         SPLIT_K=split_k,
     )
-    _w4a16_reduce_kernel[(triton.cdiv(N, 512), M)](
+    # BLOCK_N=64 -> 64 blocks on N=4096, keeping all 40 T4 SMs active during reduction.
+    _w4a16_reduce_kernel[(triton.cdiv(N, 64), M)](
         partial, scales, out, N,
         partial.stride(0), partial.stride(1), out.stride(0),
-        SPLIT_K=split_k, BLOCK_N=512, num_warps=4,
+        SPLIT_K=split_k, BLOCK_N=64, num_warps=2,
     )
     return out
