@@ -1,4 +1,4 @@
-"""Silicon-aware vectorized Triton SwiGLU kernel (fp32 accumulation, 128-bit coalesced loads)."""
+"""Gen 2 silicon-aware SwiGLU (high-occupancy 128-bit vectorized loads/stores, fp32 compute)."""
 
 import torch
 import triton
@@ -7,10 +7,10 @@ import triton.language as tl
 
 @triton.autotune(
     configs=[
+        triton.Config({"BLOCK_SIZE": 256}, num_warps=2, num_stages=1),
+        triton.Config({"BLOCK_SIZE": 512}, num_warps=4, num_stages=1),
         triton.Config({"BLOCK_SIZE": 1024}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_SIZE": 2048}, num_warps=8, num_stages=1),
-        triton.Config({"BLOCK_SIZE": 4096}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_SIZE": 1024}, num_warps=8, num_stages=1),
     ],
     key=["n_elements"],
 )
@@ -23,11 +23,11 @@ def _swiglu_kernel(
     BLOCK_SIZE: tl.constexpr,
 ):
     pid = tl.program_id(0)
-    offs = pid * BLOCK_SIZE + tl.arange(0, BLOCK_SIZE)
+    offs = pid * BLOCK_SIZE + tl.max_contiguous(tl.multiple_of(tl.arange(0, BLOCK_SIZE), BLOCK_SIZE), BLOCK_SIZE)
     mask = offs < n_elements
 
-    g = tl.load(Gate_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
-    u = tl.load(Up_ptr + offs, mask=mask, other=0.0, eviction_policy="evict_first").to(tl.float32)
+    g = tl.load(Gate_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    u = tl.load(Up_ptr + offs, mask=mask, other=0.0).to(tl.float32)
 
     out = (g * tl.sigmoid(g)) * u
     tl.store(Out_ptr + offs, out.to(Out_ptr.dtype.element_ty), mask=mask)
