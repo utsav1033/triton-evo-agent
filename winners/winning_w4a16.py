@@ -1,4 +1,4 @@
-"""Gen 2 Split-K W4A16 GEMV/GEMM: coalesced interleave epilogue, uint32 bit-shifts, SPLIT_K=8."""
+"""Gen 3 Split-K W4A16 GEMV/GEMM: SPLIT_K=16/32, low-register BLOCK_K=32/64, coalesced interleave."""
 
 import torch
 import triton
@@ -7,10 +7,10 @@ import triton.language as tl
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK_K": 64, "BLOCK_NP": 16}, num_warps=2, num_stages=2),
+        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 16}, num_warps=2, num_stages=2),
+        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
         triton.Config({"BLOCK_K": 64, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_K": 64, "BLOCK_NP": 32}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_K": 128, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 32}, num_warps=4, num_stages=2),
     ],
     key=["K", "N_packed"],
 )
@@ -67,7 +67,6 @@ def _w4a16_splitk_kernel(
         sum_x += tl.sum(x_tile, axis=0)
         x_col = x_tile[:, None]
 
-        # Logical uint32 shifts unpack 8x 4-bit nibbles in registers; -8.0 hoisted out of loop.
         acc0 += tl.sum((qw & 0xF).to(tl.float32) * x_col, axis=0)
         acc1 += tl.sum(((qw >> 4) & 0xF).to(tl.float32) * x_col, axis=0)
         acc2 += tl.sum(((qw >> 8) & 0xF).to(tl.float32) * x_col, axis=0)
@@ -83,7 +82,6 @@ def _w4a16_splitk_kernel(
     r4, r5 = acc4 - zp_bias, acc5 - zp_bias
     r6, r7 = acc6 - zp_bias, acc7 - zp_bias
 
-    # Bit-reversed interleave produces [r0[0]..r7[0], r0[1]..r7[1], ...] for 100% coalesced store.
     q0246 = tl.interleave(tl.interleave(r0, r4), tl.interleave(r2, r6))
     q1357 = tl.interleave(tl.interleave(r1, r5), tl.interleave(r3, r7))
     out_vec = tl.interleave(q0246, q1357)
@@ -119,28 +117,28 @@ def _w4a16_reduce_kernel(
 
 
 def w4a16(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
-    x_c = x.contiguous()
-    qw_c = qweight.contiguous()
-    s_c = scales.contiguous()
-    M, K = x_c.shape
-    N_packed = qw_c.shape[1]
+    if not x.is_contiguous():
+        x = x.contiguous()
+    if not qweight.is_contiguous():
+        qweight = qweight.contiguous()
+    if not scales.is_contiguous():
+        scales = scales.contiguous()
+    M, K = x.shape
+    N_packed = qweight.shape[1]
     N = N_packed * 8
 
-    # SPLIT_K=8 halves partial-buffer traffic vs 16 while keeping 256+ blocks across T4's 40 SMs.
-    split_k = 8 if M <= 4 else 4
-    partial = torch.empty((split_k, M, N), device=x_c.device, dtype=torch.float32)
-    out = torch.empty((M, N), device=x_c.device, dtype=x_c.dtype)
+    # High Split-K (16) maximizes SM occupancy for M=1 GEMV while keeping K/SPLIT_K=256 aligned.
+    split_k = 16 if M <= 2 else (8 if M <= 8 else 4)
+    partial = torch.empty((split_k, M, N), device=x.device, dtype=torch.float32)
+    out = torch.empty((M, N), device=x.device, dtype=x.dtype)
 
-    grid1 = lambda meta: (triton.cdiv(N_packed, meta["BLOCK_NP"]), split_k, M)
-    _w4a16_splitk_kernel[grid1](
-        x_c, qw_c, partial, M, K, N_packed, N,
-        x_c.stride(0), qw_c.stride(0), partial.stride(0), partial.stride(1),
+    _w4a16_splitk_kernel[lambda meta: (triton.cdiv(N_packed, meta["BLOCK_NP"]), split_k, M)](
+        x, qweight, partial, M, K, N_packed, N,
+        x.stride(0), qweight.stride(0), partial.stride(0), partial.stride(1),
         SPLIT_K=split_k,
     )
-
-    grid2 = (triton.cdiv(N, 512), M)
-    _w4a16_reduce_kernel[grid2](
-        partial, s_c, out, N,
+    _w4a16_reduce_kernel[(triton.cdiv(N, 512), M)](
+        partial, scales, out, N,
         partial.stride(0), partial.stride(1), out.stride(0),
         SPLIT_K=split_k, BLOCK_N=512, num_warps=4,
     )
