@@ -1,30 +1,31 @@
 # Silicon-Aware LLM Decode Kernel Harness (v2)
 
-A minimal, silicon-aware evolutionary harness that auto-profiles the active CUDA GPU, computes each op's theoretical HBM bandwidth roofline, enforces a 5-stage anti-cheat verification gate, and evolves custom **OpenAI Triton** kernels for the 3 core memory-bound LLM decode ops: **`RMSNorm`**, **`SwiGLU`**, and **`W4A16 GEMV`**.
+A minimal, silicon-aware Level 4 evolutionary harness that auto-profiles the active CUDA GPU, computes each op's theoretical HBM bandwidth roofline, runs untrusted kernels behind a 5-stage anti-cheat subprocess wall, tracks disk memory in `PROGRESS_<op>.md`, and evolves custom **OpenAI Triton** kernels for the 3 core memory-bound LLM decode ops: **`RMSNorm`**, **`SwiGLU`**, and **`W4A16 GEMV`**.
 
 ## Repo Layout
 
-- `hw_profile.py` — Queries `torch.cuda.get_device_properties(0)`, maps known GPUs (`T4`, `L4`, `A100`, `H100`, `RTX 4090`) to peak HBM bandwidth, and formats the roofline prompt block.
-- `verify.py` — 5-stage anti-cheat verification gate (static AST/regex fallback blocker, smoke metadata/accuracy, multi-shape sweep incl. non-pow2 dims, numerical stability edge cases, determinism + no input mutation).
+- `LOOP.md` — Levels 1–4 harness & loop contract (walls, `GREEN` check, `EXPECTED/SAW/DEAD ENDS` feedback, hard exits).
+- `hw_profile.py` — Queries `torch.cuda.get_device_properties(0)`, maps known GPUs (`T4`, `L4`, `A100`, `H100`, `RTX PRO 6000 / G4`, `RTX 4090`) to peak HBM/GDDR bandwidth, and formats the roofline prompt block.
+- `verify.py` — 5-stage anti-cheat verification gate + isolated `--bench --json` subprocess runner (static AST/regex fallback blocker, smoke metadata/accuracy, multi-shape sweep incl. non-pow2 dims, numerical stability edge cases, determinism + no input mutation).
 - `ops/` — Ground-truth PyTorch references (`float32` accumulation), minimum HBM byte calculators, and test suites:
   - `ops/rmsnorm.py`
   - `ops/swiglu.py`
   - `ops/w4a16.py`
-- `evolve.py` — CLI evolutionary loop using `google-genai`, benchmarking via `triton.testing.do_bench`, saving winners to `winners/winning_<op>.py`, and appending runs to `results.tsv`.
+- `evolve.py` — CLI Level 4 evolutionary loop using `google-genai`, persistent `PROGRESS_<op>.md` disk memory (auto-resumes after Colab disconnects), isolated `verify.py` subprocess execution, winners in `winners/winning_<op>.py`, and full logs in `results.tsv`.
 
-## Quickstart (Google Colab T4 or any CUDA GPU)
+## Quickstart (Google Colab T4 / L4 / A100 / G4 or any CUDA GPU)
 
 ```bash
 git clone https://github.com/utsav1033/triton-evo-agent.git
 cd triton-evo-agent
-pip install -U "google-genai>=2.34.0"   # torch & triton are preinstalled on Colab
+pip install -q -U "google-genai>=2.34.0,<3"   # pins <3 to avoid Colab google-adk/auth conflicts
 
 export GEMINI_API_KEY="your_api_key_here"
 
 # Check detected silicon & roofline
 python hw_profile.py
 
-# Evolve kernels (defaults to gemini-4-hydrogen; pass --model gemini-4-neon if billed)
+# Evolve kernels (auto-resumes from PROGRESS_<op>.md; pass --fresh to reset)
 python evolve.py --op rmsnorm --gens 3 --cands 2
 python evolve.py --op swiglu  --gens 3 --cands 2
 python evolve.py --op w4a16   --gens 5 --cands 2

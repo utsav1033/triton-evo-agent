@@ -10,6 +10,7 @@ KNOWN_GPU_BW_GBPS: list[tuple[tuple[str, ...], float]] = [
     (("A100", "80GB", "SXM"), 2039.0),
     (("A100", "80GB"), 1935.0),
     (("A100",), 1555.0),
+    (("RTX PRO 6000",), 1597.0),
     (("RTX 4090",), 1008.0),
     (("L4",), 300.0),
     (("T4",), 320.0),
@@ -22,6 +23,7 @@ ARCH_SRAM_KB: dict[tuple[int, int], int] = {
     (8, 6): 100,  # Ampere (RTX 30xx / A10)
     (8, 9): 100,  # Ada (L4 / RTX 4090)
     (9, 0): 228,  # Hopper (H100)
+    (12, 0): 100, # Blackwell (RTX PRO 6000 / G4)
 }
 
 

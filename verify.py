@@ -2,8 +2,9 @@
 
 import argparse
 import ast
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import importlib.util
+import json
 from pathlib import Path
 import re
 from ops import get_op
@@ -30,6 +31,7 @@ class VerifyResult:
     failed_stage: str | None
     message: str
     max_abs_err: float = 0.0
+    latency_ms: float | None = None
 
 
 def _is_triton_kernel(fn: ast.FunctionDef) -> bool:
@@ -123,8 +125,10 @@ def _check_case(fn, ref_fn, args, kwargs, rtol: float, atol: float, label: str) 
     return max_err
 
 
-def verify_kernel(kernel_path: str | Path, op_name: str, device: str = "cuda") -> VerifyResult:
-    """Run all 5 verification stages on a candidate Triton kernel file."""
+def verify_kernel(
+    kernel_path: str | Path, op_name: str, device: str = "cuda", bench: bool = False
+) -> VerifyResult:
+    """Run all 5 verification stages (and optional do_bench) on a candidate kernel."""
     path = Path(kernel_path)
     if err := stage1_static_check(path.read_text(encoding="utf-8")):
         return VerifyResult(False, "1_static_ast", err)
@@ -164,7 +168,17 @@ def verify_kernel(kernel_path: str | Path, op_name: str, device: str = "cuda") -
     except Exception as exc:
         return VerifyResult(False, "5_determinism", str(exc))
 
-    return VerifyResult(True, None, "All 5 verification stages passed.", max_abs_err=max_err)
+    latency_ms = None
+    if bench:
+        try:
+            import triton
+
+            b_args, b_kwargs = op.bench_inputs(device=device, dtype=dtype)
+            latency_ms = float(triton.testing.do_bench(lambda: fn(*b_args, **b_kwargs)))
+        except Exception as exc:
+            return VerifyResult(False, "bench", f"Benchmark failed: {exc}", max_abs_err=max_err)
+
+    return VerifyResult(True, None, "All 5 verification stages passed.", max_abs_err=max_err, latency_ms=latency_ms)
 
 
 if __name__ == "__main__":
@@ -172,7 +186,9 @@ if __name__ == "__main__":
     parser.add_argument("--op", required=True, help="Target op name (rmsnorm, swiglu, w4a16)")
     parser.add_argument("--kernel", required=True, help="Path to candidate kernel .py file")
     parser.add_argument("--device", default="cuda", help="Target device (default: cuda)")
+    parser.add_argument("--bench", action="store_true", help="Also run triton.testing.do_bench")
+    parser.add_argument("--json", action="store_true", help="Emit machine-readable VERIFY_JSON line")
     cli = parser.parse_args()
-    res = verify_kernel(cli.kernel, cli.op, cli.device)
-    print(res)
+    res = verify_kernel(cli.kernel, cli.op, cli.device, bench=cli.bench)
+    print(f"VERIFY_JSON:{json.dumps(asdict(res))}" if cli.json else res)
     raise SystemExit(0 if res.passed else 1)
