@@ -124,21 +124,24 @@ def build_prompt(hw_block, op, expected, last_saw, best_code, dead_ends) -> str:
     return "\n\n".join(parts)
 
 
-def _generate_with_retry(client, models: list[str], prompt: str) -> tuple[str, str]:
-    """Retry transient 503/429 spikes with exponential backoff."""
+def _generate_with_retry(client, models: list[str], prompt: str, thinking: str) -> tuple[str, str]:
+    """Retry transient 503/429/timeout spikes with exponential backoff."""
+    cfg = genai.types.GenerateContentConfig(
+        thinking_config=genai.types.ThinkingConfig(thinking_level=thinking)
+    )
     last_exc: Exception | None = None
     for model in models:
         for delay in (0, 5, 12, 25):
             if delay:
                 time.sleep(delay)
             try:
-                resp = client.models.generate_content(model=model, contents=prompt)
+                resp = client.models.generate_content(model=model, contents=prompt, config=cfg)
                 return extract_code(resp.text or ""), model
             except Exception as exc:
                 last_exc = exc
                 msg = str(exc)
-                if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
-                    print(f"  [retry] {model} busy (503/429), retrying...")
+                if any(k in msg for k in ("503", "UNAVAILABLE", "429", "timed out", "Timeout")):
+                    print(f"  [retry] {model} transient error ({msg[:65]}), retrying...", flush=True)
                     continue
                 raise
     raise last_exc or RuntimeError("All models failed")
@@ -156,7 +159,12 @@ def evolve(args: argparse.Namespace) -> None:
     if not api_key:
         raise SystemExit("Set GEMINI_API_KEY (or GOOGLE_API_KEY) in your environment.")
     use_vertex = args.vertexai or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() == "true"
-    client = genai.Client(api_key=api_key, vertexai=True) if use_vertex else genai.Client(api_key=api_key)
+    http_opts = genai.types.HttpOptions(timeout=args.api_timeout * 1000)
+    client = (
+        genai.Client(api_key=api_key, vertexai=True, http_options=http_opts)
+        if use_vertex
+        else genai.Client(api_key=api_key, http_options=http_opts)
+    )
     models = [args.model] + ([args.fallback_model] if args.fallback_model and args.fallback_model != args.model else [])
 
     op = get_op(args.op)
@@ -169,7 +177,7 @@ def evolve(args: argparse.Namespace) -> None:
     eager_ms = float(triton.testing.do_bench(lambda: op.reference(*b_args, **b_kwargs)))
     compile_ms = _bench_compile(op, b_args, b_kwargs)
     goal = f"beat eager ({eager_ms:.4f} ms) & compile ({_fmt(compile_ms)} ms) toward roofline ({_fmt(floor_ms)} ms, >= {args.target_bw:.0f}% peak BW)"
-    print(f"{hw_block}\nGOAL: {goal}\n" + "-" * 60)
+    print(f"{hw_block}\nGOAL: {goal}\n" + "-" * 60, flush=True)
 
     winner_path = Path("winners") / f"winning_{op.OP_NAME}.py"
     winner_path.parent.mkdir(parents=True, exist_ok=True)
@@ -183,7 +191,7 @@ def evolve(args: argparse.Namespace) -> None:
         seed_res = run_sandboxed(seed_path, op.OP_NAME, args.timeout)
         if seed_res.passed and seed_res.latency_ms is not None:
             best_code, best_ms = seed_path.read_text(encoding="utf-8"), seed_res.latency_ms
-            print(f"Resumed BEST from {seed_path}: {best_ms:.4f} ms")
+            print(f"Resumed BEST from {seed_path}: {best_ms:.4f} ms", flush=True)
 
     last_saw = f"Resumed BEST {best_ms:.4f} ms" if best_code else f"No passing kernel yet (eager {eager_ms:.4f} ms)"
     prev_fail_sig: str | None = None
@@ -194,13 +202,16 @@ def evolve(args: argparse.Namespace) -> None:
             tag = f"G{gen}C{cand}"
             prompt = build_prompt(hw_block, op, goal, last_saw, best_code, dead_ends)
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            print(f"[{tag}] Generating ({args.model}, thinking={args.thinking})...", flush=True)
             try:
-                code, used_model = _generate_with_retry(client, models, prompt)
+                code, used_model = _generate_with_retry(client, models, prompt, args.thinking)
             except Exception as exc:
-                print(f"[{tag}] API error: {exc}")
+                print(f"[{tag}] API error: {exc}", flush=True)
                 append_tsv(results_path, [ts, profile.name, op.OP_NAME, args.model, gen, cand,
                                           "API_ERR", "NA", _fmt(eager_ms), _fmt(compile_ms), _fmt(floor_ms), "NA", "NA", "NA"])
                 continue
+
+            print(f"[{tag}] Verifying & benchmarking in sandbox...", flush=True)
 
             with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False, encoding="utf-8") as f:
                 f.write(code)
@@ -215,7 +226,7 @@ def evolve(args: argparse.Namespace) -> None:
                 last_saw = f"{tag}: {fail_sig}"
                 tried.append(last_saw)
                 dead_ends.append(last_saw)
-                print(f"[{tag}] {fail_sig}")
+                print(f"[{tag}] {fail_sig}", flush=True)
                 append_tsv(results_path, [ts, profile.name, op.OP_NAME, used_model, gen, cand,
                                           f"FAIL:{ver.failed_stage}", "NA", _fmt(eager_ms), _fmt(compile_ms),
                                           _fmt(floor_ms), "NA", "NA", _fmt(ver.max_abs_err, 6)])
@@ -223,7 +234,7 @@ def evolve(args: argparse.Namespace) -> None:
                 save_progress(progress_path, op.OP_NAME, f"{profile.name}, {profile.arch}", goal, best_line, tried, dead_ends, f"fix {ver.failed_stage}")
                 if fail_sig == prev_fail_sig:
                     exit_reason = f"same SAW repeated twice ({fail_sig}) — escalate"
-                    print(f"EXIT: {exit_reason}")
+                    print(f"EXIT: {exit_reason}", flush=True)
                     break
                 prev_fail_sig = fail_sig
                 continue
@@ -234,7 +245,7 @@ def evolve(args: argparse.Namespace) -> None:
             pct_bw = (100.0 * gbps / profile.peak_hbm_bw_gbps) if profile.peak_hbm_bw_gbps else None
             summary = f"PASS {ms:.4f} ms | {gbps:.1f} GB/s ({_fmt(pct_bw, 1)}% peak)"
             last_saw = f"{tag}: {summary}"
-            print(f"[{tag}] {summary} | err={ver.max_abs_err:.2e} ({used_model})")
+            print(f"[{tag}] {summary} | err={ver.max_abs_err:.2e} ({used_model})", flush=True)
             append_tsv(results_path, [ts, profile.name, op.OP_NAME, used_model, gen, cand, "PASS",
                                       _fmt(ms), _fmt(eager_ms), _fmt(compile_ms), _fmt(floor_ms),
                                       _fmt(gbps, 1), _fmt(pct_bw, 1), _fmt(ver.max_abs_err, 6)])
@@ -243,7 +254,7 @@ def evolve(args: argparse.Namespace) -> None:
                 best_ms, best_code = ms, code
                 winner_path.write_text(code, encoding="utf-8")
                 tried.append(f"{last_saw} -> NEW BEST")
-                print(f"  -> New winner saved to {winner_path} ({eager_ms / best_ms:.2f}x vs eager)")
+                print(f"  -> New winner saved to {winner_path} ({eager_ms / best_ms:.2f}x vs eager)", flush=True)
             else:
                 tried.append(f"{last_saw} (slower than best {best_ms:.4f} ms)")
                 dead_ends.append(f"{tag}: {ms:.4f} ms slower than best {best_ms:.4f} ms")
@@ -253,13 +264,13 @@ def evolve(args: argparse.Namespace) -> None:
 
             if pct_bw is not None and pct_bw >= args.target_bw:
                 exit_reason = f"target reached ({pct_bw:.1f}% >= {args.target_bw:.0f}% peak HBM BW)"
-                print(f"EXIT: {exit_reason}")
+                print(f"EXIT: {exit_reason}", flush=True)
                 break
         else:
             continue
         break
 
-    print("-" * 60 + f"\nDone ({exit_reason}). State saved to {progress_path}")
+    print("-" * 60 + f"\nDone ({exit_reason}). State saved to {progress_path}", flush=True)
 
 
 if __name__ == "__main__":
@@ -268,6 +279,8 @@ if __name__ == "__main__":
     p.add_argument("--gens", type=int, default=3, help="Number of generations")
     p.add_argument("--cands", type=int, default=2, help="Candidates per generation")
     p.add_argument("--model", default="gemini-4-hydrogen", help="Primary Gemini model ID")
+    p.add_argument("--thinking", default="MEDIUM", choices=("LOW", "MEDIUM", "HIGH"), help="Gemini 4 thinking level")
+    p.add_argument("--api-timeout", type=int, default=90, help="Per-API-request timeout (seconds)")
     p.add_argument("--fallback-model", default=None, help="Optional fallback model on persistent 503/429")
     p.add_argument("--vertexai", action="store_true", help="Use Vertex AI Express Mode backend")
     p.add_argument("--seed", default=None, help="Optional path to seed kernel .py")
