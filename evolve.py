@@ -26,9 +26,13 @@ NEVER_RULES = "torch.nn.functional, torch.matmul, @, mean/rsqrt/silu host fallba
 
 
 def extract_code(text: str) -> str:
-    """Extract Python source from a markdown code fence (or return raw text)."""
-    m = re.search(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
-    return (m.group(1) if m else text).strip() + "\n"
+    """Extract the Triton module from markdown code fences (prefers @triton block, else longest)."""
+    blocks = re.findall(r"```(?:python)?\s*\n(.*?)```", text, re.DOTALL)
+    if not blocks:
+        return text.strip() + "\n"
+    triton_blocks = [b for b in blocks if "@triton" in b or "triton.jit" in b]
+    best = max(triton_blocks or blocks, key=len)
+    return best.strip() + "\n"
 
 
 def _fmt(val: float | None, digits: int = 4) -> str:
