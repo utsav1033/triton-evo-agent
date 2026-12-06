@@ -9,6 +9,7 @@ import re
 import subprocess
 import sys
 import tempfile
+import time
 import torch
 import triton
 from google import genai
@@ -119,6 +120,26 @@ def build_prompt(hw_block, op, expected, last_saw, best_code, dead_ends) -> str:
     return "\n\n".join(parts)
 
 
+def _generate_with_retry(client, models: list[str], prompt: str) -> tuple[str, str]:
+    """Retry transient 503/429 spikes with short backoff, then fall back to backup model."""
+    last_exc: Exception | None = None
+    for model in models:
+        for delay in (0, 3, 8):
+            if delay:
+                time.sleep(delay)
+            try:
+                resp = client.models.generate_content(model=model, contents=prompt)
+                return extract_code(resp.text or ""), model
+            except Exception as exc:
+                last_exc = exc
+                msg = str(exc)
+                if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
+                    print(f"  [retry] {model} transient error ({msg[:70]}...)")
+                    continue
+                raise
+    raise last_exc or RuntimeError("All models failed")
+
+
 def append_tsv(path: Path, row: list) -> None:
     if not path.exists():
         path.write_text(TSV_HEADER, encoding="utf-8")
@@ -132,6 +153,7 @@ def evolve(args: argparse.Namespace) -> None:
         raise SystemExit("Set GEMINI_API_KEY (or GOOGLE_API_KEY) in your environment.")
     use_vertex = args.vertexai or os.environ.get("GOOGLE_GENAI_USE_VERTEXAI", "").lower() == "true"
     client = genai.Client(api_key=api_key, vertexai=True) if use_vertex else genai.Client(api_key=api_key)
+    models = [args.model] + ([args.fallback_model] if args.fallback_model and args.fallback_model != args.model else [])
 
     op = get_op(args.op)
     profile = get_gpu_profile(0)
@@ -169,8 +191,7 @@ def evolve(args: argparse.Namespace) -> None:
             prompt = build_prompt(hw_block, op, goal, last_saw, best_code, dead_ends)
             ts = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             try:
-                resp = client.models.generate_content(model=args.model, contents=prompt)
-                code = extract_code(resp.text or "")
+                code, used_model = _generate_with_retry(client, models, prompt)
             except Exception as exc:
                 print(f"[{tag}] API error: {exc}")
                 append_tsv(results_path, [ts, profile.name, op.OP_NAME, args.model, gen, cand,
@@ -191,7 +212,7 @@ def evolve(args: argparse.Namespace) -> None:
                 tried.append(last_saw)
                 dead_ends.append(last_saw)
                 print(f"[{tag}] {fail_sig}")
-                append_tsv(results_path, [ts, profile.name, op.OP_NAME, args.model, gen, cand,
+                append_tsv(results_path, [ts, profile.name, op.OP_NAME, used_model, gen, cand,
                                           f"FAIL:{ver.failed_stage}", "NA", _fmt(eager_ms), _fmt(compile_ms),
                                           _fmt(floor_ms), "NA", "NA", _fmt(ver.max_abs_err, 6)])
                 best_line = f"{best_ms:.4f} ms -> {winner_path}" if best_code else "none"
@@ -209,8 +230,8 @@ def evolve(args: argparse.Namespace) -> None:
             pct_bw = (100.0 * gbps / profile.peak_hbm_bw_gbps) if profile.peak_hbm_bw_gbps else None
             summary = f"PASS {ms:.4f} ms | {gbps:.1f} GB/s ({_fmt(pct_bw, 1)}% peak)"
             last_saw = f"{tag}: {summary}"
-            print(f"[{tag}] {summary} | err={ver.max_abs_err:.2e}")
-            append_tsv(results_path, [ts, profile.name, op.OP_NAME, args.model, gen, cand, "PASS",
+            print(f"[{tag}] {summary} | err={ver.max_abs_err:.2e} ({used_model})")
+            append_tsv(results_path, [ts, profile.name, op.OP_NAME, used_model, gen, cand, "PASS",
                                       _fmt(ms), _fmt(eager_ms), _fmt(compile_ms), _fmt(floor_ms),
                                       _fmt(gbps, 1), _fmt(pct_bw, 1), _fmt(ver.max_abs_err, 6)])
 
@@ -242,7 +263,8 @@ if __name__ == "__main__":
     p.add_argument("--op", required=True, choices=AVAILABLE_OPS, help="Target decode op")
     p.add_argument("--gens", type=int, default=3, help="Number of generations")
     p.add_argument("--cands", type=int, default=2, help="Candidates per generation")
-    p.add_argument("--model", default="gemini-4-hydrogen", help="Gemini model ID")
+    p.add_argument("--model", default="gemini-4-hydrogen", help="Primary Gemini model ID")
+    p.add_argument("--fallback-model", default="gemini-3.8-flash", help="Fallback model on 503/429 spikes")
     p.add_argument("--vertexai", action="store_true", help="Use Vertex AI Express Mode backend")
     p.add_argument("--seed", default=None, help="Optional path to seed kernel .py")
     p.add_argument("--progress", default=None, help="Progress disk memory path (default: PROGRESS_<op>.md)")
