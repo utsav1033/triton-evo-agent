@@ -121,10 +121,10 @@ def build_prompt(hw_block, op, expected, last_saw, best_code, dead_ends) -> str:
 
 
 def _generate_with_retry(client, models: list[str], prompt: str) -> tuple[str, str]:
-    """Retry transient 503/429 spikes with short backoff, then fall back to backup model."""
+    """Retry transient 503/429 spikes with exponential backoff."""
     last_exc: Exception | None = None
     for model in models:
-        for delay in (0, 3, 8):
+        for delay in (0, 5, 12, 25):
             if delay:
                 time.sleep(delay)
             try:
@@ -134,7 +134,7 @@ def _generate_with_retry(client, models: list[str], prompt: str) -> tuple[str, s
                 last_exc = exc
                 msg = str(exc)
                 if "503" in msg or "UNAVAILABLE" in msg or "429" in msg:
-                    print(f"  [retry] {model} transient error ({msg[:70]}...)")
+                    print(f"  [retry] {model} busy (503/429), retrying...")
                     continue
                 raise
     raise last_exc or RuntimeError("All models failed")
@@ -264,7 +264,7 @@ if __name__ == "__main__":
     p.add_argument("--gens", type=int, default=3, help="Number of generations")
     p.add_argument("--cands", type=int, default=2, help="Candidates per generation")
     p.add_argument("--model", default="gemini-4-hydrogen", help="Primary Gemini model ID")
-    p.add_argument("--fallback-model", default="gemini-3.8-flash", help="Fallback model on 503/429 spikes")
+    p.add_argument("--fallback-model", default=None, help="Optional fallback model on persistent 503/429")
     p.add_argument("--vertexai", action="store_true", help="Use Vertex AI Express Mode backend")
     p.add_argument("--seed", default=None, help="Optional path to seed kernel .py")
     p.add_argument("--progress", default=None, help="Progress disk memory path (default: PROGRESS_<op>.md)")
