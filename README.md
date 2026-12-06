@@ -1,36 +1,43 @@
-# Autonomous W4A16 Triton Kernel Optimizer
+# Silicon-Aware LLM Decode Kernel Harness (v2)
 
-An evolutionary LLM agent that automatically generates, mathematically verifies (`torch.allclose`), and benchmarks custom **OpenAI Triton** kernels for 4-bit weight-only matrix-vector multiplication (**W4A16 GEMV**)—the core memory-bandwidth bottleneck in single-token LLM decoding.
+A minimal, silicon-aware evolutionary harness that auto-profiles the active CUDA GPU, computes each op's theoretical HBM bandwidth roofline, enforces a 5-stage anti-cheat verification gate, and evolves custom **OpenAI Triton** kernels for the 3 core memory-bound LLM decode ops: **`RMSNorm`**, **`SwiGLU`**, and **`W4A16 GEMV`**.
 
-Running on a single **NVIDIA T4 GPU** (Google Colab), the agent evolved a verified kernel that runs **3.26× faster than NVIDIA's native FP16 cuBLAS** and **47.92× faster than naive PyTorch**.
+## Repo Layout
 
-## Benchmark Results (NVIDIA T4, `K=4096, N=4096`, `batch=1`)
+- `hw_profile.py` — Queries `torch.cuda.get_device_properties(0)`, maps known GPUs (`T4`, `L4`, `A100`, `H100`, `RTX 4090`) to peak HBM bandwidth, and formats the roofline prompt block.
+- `verify.py` — 5-stage anti-cheat verification gate (static AST/regex fallback blocker, smoke metadata/accuracy, multi-shape sweep incl. non-pow2 dims, numerical stability edge cases, determinism + no input mutation).
+- `ops/` — Ground-truth PyTorch references (`float32` accumulation), minimum HBM byte calculators, and test suites:
+  - `ops/rmsnorm.py`
+  - `ops/swiglu.py`
+  - `ops/w4a16.py`
+- `evolve.py` — CLI evolutionary loop using `google-genai`, benchmarking via `triton.testing.do_bench`, saving winners to `winners/winning_<op>.py`, and appending runs to `results.tsv`.
 
-| Implementation | Latency (ms) | Speedup vs. PyTorch | Speedup vs. cuBLAS FP16 | Effective Bandwidth |
-|---|---:|---:|---:|---:|
-| Naive PyTorch W4A16 (unfused) | 2.6764 ms | 1.00× | 0.07× | — |
-| NVIDIA cuBLAS FP16 (`x @ w_fp16`) | 0.1821 ms | 14.70× | 1.00× | — |
-| **Agent-Evolved Triton W4A16** | **0.0559 ms** | **47.92×** | **3.26×** | **150.5 GB/s** *(T4 peak: 320 GB/s)* |
-
-*(Theoretical maximum speedup of 4-bit over 16-bit memory-bound GEMV is 4.0×.)*
-
-## How the Agent Loop Works
-
-1. **Generate / Mutate:** Prompts Gemini (`gemini-2.5-pro` with fallback) to write or optimize a Triton W4A16 GEMV kernel targeting the T4 architecture.
-2. **Compile & Verify:** Writes each candidate to a temporary `.py` file for `@triton.jit` compilation, then checks output shapes and numerical accuracy against a ground-truth PyTorch reference (`rtol=2e-2, atol=2e-2`).
-3. **Benchmark & Evolve:** Times passing kernels with `triton.testing.do_bench`. Broken kernels feed their tracebacks back into the next prompt; faster kernels become the new parent for the next generation (5 generations × 2 candidates).
-
-## Key Optimizations Discovered by the Agent
-
-Without manual intervention, the winning kernel (`winning_kernel.py`) combined four GPU systems optimizations:
-* **Register-Level 4-Bit Unpacking:** Loads packed `int32` weights (8× 4-bit weights per word) and unpacks them directly inside registers/SRAM, eliminating ~400 MB of intermediate HBM traffic.
-* **Algebraic Hoisting:** Factors out the zero-point offset (`-8.0`) from the inner loop via $\sum (u - 8)x = \sum (u \cdot x) - 8\sum x$, avoiding millions of redundant subtractions.
-* **Split-K Parallelism (`SPLIT_K = 16`):** Slices the reduction dimension into 16 parallel chunks to saturate the T4's Streaming Multiprocessors during batch-1 decode, followed by a lightweight reduction kernel.
-* **L2 Cache Eviction Hints & Autotuning:** Uses `evict_last` to pin the reused activation vector `x` in L2 cache, `evict_first` to stream `qweight` without cache pollution, and `@triton.autotune` across 8 tile/warp configurations.
-
-## Quickstart
+## Quickstart (Google Colab T4 or any CUDA GPU)
 
 ```bash
-pip install -r requirements.txt
+git clone https://github.com/utsav1033/triton-evo-agent.git
+cd triton-evo-agent
+pip install -U "google-genai>=2.34.0"   # torch & triton are preinstalled on Colab
+
 export GEMINI_API_KEY="your_api_key_here"
-python evolve.py
+
+# Check detected silicon & roofline
+python hw_profile.py
+
+# Evolve kernels (defaults to gemini-4-hydrogen; pass --model gemini-4-neon if billed)
+python evolve.py --op rmsnorm --gens 3 --cands 2
+python evolve.py --op swiglu  --gens 3 --cands 2
+python evolve.py --op w4a16   --gens 5 --cands 2
+```
+
+> **Tip:** To polish a winning kernel with a heavier model, pass `--seed winners/winning_w4a16.py --model gemini-4-neon`. For Vertex AI Express Mode keys (`AQ.`), add `--vertexai` (or `export GOOGLE_GENAI_USE_VERTEXAI=true`).
+
+## Benchmark Summary (NVIDIA T4 — `sm_75`, 40 SMs, 320 GB/s Peak HBM)
+
+| Op | Eager PyTorch | `torch.compile` | Evolved Triton | % Peak HBM BW |
+|---|---:|---:|---:|---:|
+| **RMSNorm** (`1024×4096`, fp16) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| **SwiGLU** (`256×14336`, fp16) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
+| **W4A16 GEMV** (`1×4096×4096`, w4a16) | _TBD_ | _TBD_ | _TBD_ *(v1: 0.0559 ms)* | _TBD_ *(v1: 47.0%)* |
+
+*(Run the 3 `evolve.py` commands on Colab T4 and populate this table from `results.tsv`.)*
