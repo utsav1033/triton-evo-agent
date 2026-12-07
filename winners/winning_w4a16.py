@@ -1,4 +1,4 @@
-"""Gen 4 Split-K W4A16 GEMV/GEMM: zero-barrier epilogue, BLOCK_K=128/256, full-SM reducer."""
+"""Gen 5 Split-K W4A16 GEMV/GEMM: 128B/256B coalesced BLOCK_NP=32/64 tiles + SPLIT_K=16."""
 
 import torch
 import triton
@@ -7,11 +7,12 @@ import triton.language as tl
 
 @triton.autotune(
     configs=[
-        triton.Config({"BLOCK_K": 64, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_K": 128, "BLOCK_NP": 8}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_K": 128, "BLOCK_NP": 16}, num_warps=4, num_stages=2),
-        triton.Config({"BLOCK_K": 256, "BLOCK_NP": 8}, num_warps=4, num_stages=1),
-        triton.Config({"BLOCK_K": 256, "BLOCK_NP": 16}, num_warps=8, num_stages=1),
+        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 64, "BLOCK_NP": 32}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 64, "BLOCK_NP": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_K": 128, "BLOCK_NP": 32}, num_warps=8, num_stages=2),
+        triton.Config({"BLOCK_K": 32, "BLOCK_NP": 64}, num_warps=4, num_stages=2),
+        triton.Config({"BLOCK_K": 64, "BLOCK_NP": 64}, num_warps=8, num_stages=2),
     ],
     key=["K", "N_packed"],
 )
@@ -64,7 +65,7 @@ def _w4a16_splitk_kernel(
             mask=k_mask[:, None] & np_mask[None, :],
             other=0,
             eviction_policy="evict_first",
-        ).to(tl.uint32, bitcast=True)
+        )
         sum_x += tl.sum(x_tile, axis=0)
         x_col = x_tile[:, None]
 
@@ -75,7 +76,7 @@ def _w4a16_splitk_kernel(
         acc4 += tl.sum(((qw >> 16) & 0xF).to(tl.float32) * x_col, axis=0)
         acc5 += tl.sum(((qw >> 20) & 0xF).to(tl.float32) * x_col, axis=0)
         acc6 += tl.sum(((qw >> 24) & 0xF).to(tl.float32) * x_col, axis=0)
-        acc7 += tl.sum((qw >> 28).to(tl.float32) * x_col, axis=0)
+        acc7 += tl.sum(((qw >> 28) & 0xF).to(tl.float32) * x_col, axis=0)
 
     zp_bias = 8.0 * sum_x
     p_base = Partial_ptr + pid_k * stride_pk + pid_m * stride_pm + np_offs * 8
@@ -135,10 +136,9 @@ def w4a16(x: torch.Tensor, qweight: torch.Tensor, scales: torch.Tensor) -> torch
         x.stride(0), qweight.stride(0), partial.stride(0), partial.stride(1),
         SPLIT_K=split_k,
     )
-    # BLOCK_N=64 -> 64 blocks on N=4096, keeping all 40 T4 SMs active during reduction.
-    _w4a16_reduce_kernel[(triton.cdiv(N, 64), M)](
+    _w4a16_reduce_kernel[(triton.cdiv(N, 256), M)](
         partial, scales, out, N,
         partial.stride(0), partial.stride(1), out.stride(0),
-        SPLIT_K=split_k, BLOCK_N=64, num_warps=2,
+        SPLIT_K=split_k, BLOCK_N=256, num_warps=4,
     )
     return out
