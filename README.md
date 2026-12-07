@@ -33,12 +33,24 @@ python evolve.py --op w4a16   --gens 5 --cands 2
 
 > **Tip:** To polish a winning kernel with a heavier model, pass `--seed winners/winning_w4a16.py --model gemini-4-neon`. For Vertex AI Express Mode keys (`AQ.`), add `--vertexai` (or `export GOOGLE_GENAI_USE_VERTEXAI=true`).
 
-## Benchmark Summary (NVIDIA T4 — `sm_75`, 40 SMs, 320 GB/s Peak HBM)
+## Cross-Silicon Benchmark Summary
+
+### 1. NVIDIA Tesla T4 (`sm_75`, 40 SMs, 320 GB/s Peak GDDR6 — OpenAI Triton)
 
 | Op | Eager PyTorch | `torch.compile` | Evolved Triton | % Peak HBM BW |
 |---|---:|---:|---:|---:|
-| **RMSNorm** (`1024×4096`, fp16) | 0.7476 ms | 0.0745 ms | **0.0738 ms** *(10.1× vs Eager)* | **71.1%** *(227.6 GB/s)* |
-| **SwiGLU** (`256×14336`, fp16) | 0.6152 ms | 0.0910 ms | **0.0908 ms** *(6.8× vs Eager)* | **75.8%** *(242.5 GB/s)* |
-| **W4A16 GEMV** (`1×4096×4096`, w4a16) | 2.9719 ms | 0.6566 ms | **0.0546 ms** *(54.4× vs Eager, 12.0× vs compile)* | **48.2%** *(154.2 GB/s)* |
+| **RMSNorm** (`1024×4096`, fp16) | 0.7476 ms | 0.0745 ms | **0.0738 ms** *(10.1× vs Eager, 1.01× vs compile)* | **71.1%** *(227.6 GB/s)* |
+| **SwiGLU** (`256×14336`, fp16) | 0.6152 ms | 0.0910 ms | **0.0908 ms** *(6.8× vs Eager, 1.00× vs compile)* | **75.8%** *(242.5 GB/s)* |
+| **W4A16 GEMV** (`1×4096×4096`, w4a16) | 2.9719 ms | 0.6566 ms | **0.0544 ms** *(54.5× vs Eager, **12.08× vs compile**)* | **48.3%** *(154.7 GB/s)* |
 
-*(All 3 winning kernels in `winners/` pass all 5 stages of `verify.py` and reproduce via `python bench_all.py`.)*
+*(All 3 GPU winning kernels in `winners/` pass all 5 stages of `verify.py` and reproduce via `python bench_all.py`.)*
+
+### 2. Google Cloud TPU `v5e-1` (`TPU v5 lite`, 128×128 MXU, 128 MB VMEM, 819 GB/s Peak HBM — JAX Pallas)
+
+| Op | Roofline | Eager JAX | `jax.jit` (XLA) | Custom Pallas | % Peak HBM BW |
+|---|---:|---:|---:|---:|---:|
+| **RMSNorm** (`4096×8192`, bf16) | 0.1639 ms | 2.2536 ms | 0.2841 ms | **0.2082 ms** *(10.8× vs Eager, **1.36× vs XLA**)* | **78.7%** *(644.7 GB/s)* |
+| **SwiGLU** (`2048×14336`, bf16) | 0.2151 ms | 2.2454 ms | 0.2628 ms | **0.2647 ms** *(8.5× vs Eager, 0.99× vs XLA)* | **81.3%** *(665.5 GB/s)* |
+| **W4A16 GEMV** (`1×8192×28672`, w4a16) | 0.1436 ms | 20.0859 ms | 0.6732 ms | **0.2324 ms** *(**86.4× vs Eager, 2.90× vs XLA**)* | **61.8%** *(506.0 GB/s)* |
+
+*(Reproduce on any Colab/GCP TPU via `python tpu/bench_tpu.py`. Detailed per-generation hardware logs and dead ends are tracked in `PROGRESS_<op>.md` and `PROGRESS_tpu_v5e.md`.)*

@@ -75,7 +75,7 @@ def bytes_swiglu(gate: jax.Array, up: jax.Array) -> int:
 def pallas_swiglu(gate: jax.Array, up: jax.Array) -> jax.Array:
     orig_m, orig_n = gate.shape
     bm = 128 if orig_m >= 128 else 8
-    bn = 1024 if (orig_n >= 1024 and orig_n % 1024 == 0) else 128
+    bn = 2048 if (orig_n >= 2048 and orig_n % 2048 == 0) else (1024 if orig_n >= 1024 else 128)
     g_pad, _, _ = _pad_to(gate, bm, bn)
     u_pad, _, _ = _pad_to(up, bm, bn)
     m_pad, n_pad = g_pad.shape
