@@ -1,4 +1,4 @@
-"""Gen 2 Raw CUDA C++ + inline PTX: 128-bit uint4 LDG.E.128 + lop3.b32 Marlin unpack + Split-K."""
+"""Gen 3 Raw CUDA C++ + inline PTX: 100%-occupancy dim3(32,8), lop3.b32 + HFMA2 SIMD, cached workspace."""
 
 import torch
 from torch.utils.cpp_extension import load_inline
@@ -9,44 +9,28 @@ CUDA_SRC = r"""
 #include <cuda_fp16.h>
 #include <cstdint>
 
-__device__ __forceinline__ float2 unpack_two_u4(uint32_t q_shifted, half2 zp) {
+__device__ __forceinline__ half2 unpack_h2(uint32_t q_shifted, half2 zp) {
     uint32_t bits;
     asm("lop3.b32 %0, %1, %2, %3, 0xEA;"
         : "=r"(bits)
         : "r"(q_shifted), "r"(0x000F000Fu), "r"(0x64006400u));
-    half2 h = __hsub2(*reinterpret_cast<const half2*>(&bits), zp);
-    return __half22float2(h);
+    return __hsub2(*reinterpret_cast<const half2*>(&bits), zp);
 }
 
-__device__ __forceinline__ void mac8(uint32_t q, float xv, half2 zp, float* a) {
-    float2 w04 = unpack_two_u4(q, zp);
-    float2 w15 = unpack_two_u4(q >> 4, zp);
-    float2 w26 = unpack_two_u4(q >> 8, zp);
-    float2 w37 = unpack_two_u4(q >> 12, zp);
-    a[0] = fmaf(w04.x, xv, a[0]);
-    a[4] = fmaf(w04.y, xv, a[4]);
-    a[1] = fmaf(w15.x, xv, a[1]);
-    a[5] = fmaf(w15.y, xv, a[5]);
-    a[2] = fmaf(w26.x, xv, a[2]);
-    a[6] = fmaf(w26.y, xv, a[6]);
-    a[3] = fmaf(w37.x, xv, a[3]);
-    a[7] = fmaf(w37.y, xv, a[7]);
-}
-
-// Fast path: 128-bit uint4 loads (8 threads x 16B = 128B full cache line), 32x x-reuse, exact SM waves.
-__global__ void w4a16_splitk_uint4_kernel(
+// 32 threads along N_packed = 128B exact cache line; 8 warps along K = 100% Turing occupancy.
+__global__ void __launch_bounds__(256, 4) w4a16_splitk_hfma2_kernel(
     const half* __restrict__ X,
-    const uint4* __restrict__ QW4,
+    const int32_t* __restrict__ QW,
     float* __restrict__ Partial,
     int M,
     int K,
-    int N_vec4,
+    int N_packed,
     int N,
     int split_k
 ) {
-    const int tx = threadIdx.x;  // 0..7  (8 x uint4 = 128B full cache line = 256 outputs/block)
-    const int ty = threadIdx.y;  // 0..15 (16 threads split K slice)
-    const int np4 = blockIdx.x * 8 + tx;
+    const int tx = threadIdx.x;  // 0..31 (full warp = 128B coalesced load)
+    const int ty = threadIdx.y;  // 0..7  (8 warps split K)
+    const int np = blockIdx.x * 32 + tx;
     const int pid_k = blockIdx.y;
     const int m = blockIdx.z;
 
@@ -54,55 +38,77 @@ __global__ void w4a16_splitk_uint4_kernel(
     const int k_start = pid_k * k_per;
     const int k_end = min(k_start + k_per, K);
 
-    const uint32_t kZpBits = 0x64086408u;
+    const uint32_t kZpBits = 0x64086408u;  // half2(1032.0, 1032.0)
     const half2 zp = *reinterpret_cast<const half2*>(&kZpBits);
+    const uint32_t kZeroBits = 0x00000000u;
+    const half2 zero2 = *reinterpret_cast<const half2*>(&kZeroBits);
 
-    float acc[32];
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) acc[i] = 0.0f;
+    float acc0 = 0.0f, acc1 = 0.0f, acc2 = 0.0f, acc3 = 0.0f;
+    float acc4 = 0.0f, acc5 = 0.0f, acc6 = 0.0f, acc7 = 0.0f;
 
     const half* x_row = X + m * K;
-    if (np4 < N_vec4) {
-        #pragma unroll 4
-        for (int k = k_start + ty; k < k_end; k += 16) {
-            float xv = __half2float(__ldg(x_row + k));
-            uint4 v = __ldg(QW4 + k * N_vec4 + np4);
-            mac8(v.x, xv, zp, &acc[0]);
-            mac8(v.y, xv, zp, &acc[8]);
-            mac8(v.z, xv, zp, &acc[16]);
-            mac8(v.w, xv, zp, &acc[24]);
+    if (np < N_packed) {
+        int k = k_start + ty;
+        // Process 8 K-steps per chunk in native FP16x2 (HFMA2 = 2x Turing throughput), then flush to FP32.
+        for (; k + 56 < k_end; k += 64) {
+            half2 h04 = zero2, h15 = zero2, h26 = zero2, h37 = zero2;
+            #pragma unroll
+            for (int u = 0; u < 8; ++u) {
+                int ku = k + u * 8;
+                half xh = __ldg(x_row + ku);
+                half2 xv2 = __halves2half2(xh, xh);
+                uint32_t q = static_cast<uint32_t>(__ldg(QW + ku * N_packed + np));
+
+                h04 = __hfma2(unpack_h2(q, zp), xv2, h04);
+                h15 = __hfma2(unpack_h2(q >> 4, zp), xv2, h15);
+                h26 = __hfma2(unpack_h2(q >> 8, zp), xv2, h26);
+                h37 = __hfma2(unpack_h2(q >> 12, zp), xv2, h37);
+            }
+            float2 f04 = __half22float2(h04); acc0 += f04.x; acc4 += f04.y;
+            float2 f15 = __half22float2(h15); acc1 += f15.x; acc5 += f15.y;
+            float2 f26 = __half22float2(h26); acc2 += f26.x; acc6 += f26.y;
+            float2 f37 = __half22float2(h37); acc3 += f37.x; acc7 += f37.y;
+        }
+        if (k < k_end) {
+            half2 h04 = zero2, h15 = zero2, h26 = zero2, h37 = zero2;
+            for (; k < k_end; k += 8) {
+                half xh = __ldg(x_row + k);
+                half2 xv2 = __halves2half2(xh, xh);
+                uint32_t q = static_cast<uint32_t>(__ldg(QW + k * N_packed + np));
+
+                h04 = __hfma2(unpack_h2(q, zp), xv2, h04);
+                h15 = __hfma2(unpack_h2(q >> 4, zp), xv2, h15);
+                h26 = __hfma2(unpack_h2(q >> 8, zp), xv2, h26);
+                h37 = __hfma2(unpack_h2(q >> 12, zp), xv2, h37);
+            }
+            float2 f04 = __half22float2(h04); acc0 += f04.x; acc4 += f04.y;
+            float2 f15 = __half22float2(h15); acc1 += f15.x; acc5 += f15.y;
+            float2 f26 = __half22float2(h26); acc2 += f26.x; acc6 += f26.y;
+            float2 f37 = __half22float2(h37); acc3 += f37.x; acc7 += f37.y;
         }
     }
 
-    // Intra-warp reduction across 4 ty rows (same tx).
-    #pragma unroll
-    for (int i = 0; i < 32; ++i) {
-        acc[i] += __shfl_down_sync(0xffffffffu, acc[i], 16);
-        acc[i] += __shfl_down_sync(0xffffffffu, acc[i], 8);
-    }
-
-    // 4 warps write to bank-conflict-free 4.2 KB shared memory.
-    __shared__ float smem[4][8][33];
-    const int warp_id = ty >> 2;
-    const int sub_y = ty & 3;
-    if (sub_y == 0) {
-        #pragma unroll
-        for (int i = 0; i < 32; ++i) smem[warp_id][tx][i] = acc[i];
-    }
+    // Bank-conflict-free 8 KB shared-memory reduction across 8 warps.
+    __shared__ float smem[8][8][32];
+    smem[ty][0][tx] = acc0;
+    smem[ty][1][tx] = acc1;
+    smem[ty][2][tx] = acc2;
+    smem[ty][3][tx] = acc3;
+    smem[ty][4][tx] = acc4;
+    smem[ty][5][tx] = acc5;
+    smem[ty][6][tx] = acc6;
+    smem[ty][7][tx] = acc7;
     __syncthreads();
 
-    // Coalesced reduction & write of 256 contiguous floats by 128 threads.
-    const int tid = ty * 8 + tx;
-    float* p_out = Partial + (pid_k * M + m) * N + blockIdx.x * 256;
-    #pragma unroll
-    for (int pass = 0; pass < 2; ++pass) {
-        const int c = tid + pass * 128;
-        const int col = blockIdx.x * 256 + c;
-        if (col < N) {
-            const int t = c >> 5;
-            const int j = c & 31;
-            p_out[c] = smem[0][t][j] + smem[1][t][j] + smem[2][t][j] + smem[3][t][j];
-        }
+    // All 256 threads write 256 contiguous floats (100% coalesced).
+    const int tid = ty * 32 + tx;
+    const int col = blockIdx.x * 256 + tid;
+    if (col < N) {
+        const int t = tid >> 3;
+        const int j = tid & 7;
+        float s = smem[0][j][t] + smem[1][j][t] + smem[2][j][t] + smem[3][j][t]
+                + smem[4][j][t] + smem[5][j][t] + smem[6][j][t] + smem[7][j][t];
+        Partial[(pid_k * M + m) * N + col] = s;
     }
 }
 
@@ -125,52 +131,7 @@ __global__ void w4a16_reduce_kernel(
     Out[m * N + col] = __float2half(total * __half2float(__ldg(Scales + col)));
 }
 
-// Fallback path for non-4-aligned N_packed (e.g., N=1032 -> N_packed=129).
-__global__ void w4a16_gemv_scalar_kernel(
-    const half* __restrict__ X,
-    const int32_t* __restrict__ QW,
-    const half* __restrict__ Scales,
-    half* __restrict__ Out,
-    int K,
-    int N_packed,
-    int N
-) {
-    const int tx = threadIdx.x;
-    const int ty = threadIdx.y;
-    const int np = blockIdx.x * 8 + tx;
-    const int m = blockIdx.y;
-    const uint32_t kZpBits = 0x64086408u;
-    const half2 zp = *reinterpret_cast<const half2*>(&kZpBits);
-
-    float acc[8] = {0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f, 0.f};
-    const half* x_row = X + m * K;
-    if (np < N_packed) {
-        for (int k = ty; k < K; k += 32) {
-            float xv = __half2float(__ldg(x_row + k));
-            uint32_t q = static_cast<uint32_t>(__ldg(QW + k * N_packed + np));
-            mac8(q, xv, zp, acc);
-        }
-    }
-    #pragma unroll
-    for (int i = 0; i < 8; ++i) {
-        acc[i] += __shfl_down_sync(0xffffffffu, acc[i], 16);
-        acc[i] += __shfl_down_sync(0xffffffffu, acc[i], 8);
-    }
-    __shared__ float smem[8][8][9];
-    const int warp_id = ty >> 2;
-    if ((ty & 3) == 0) {
-        #pragma unroll
-        for (int i = 0; i < 8; ++i) smem[warp_id][tx][i] = acc[i];
-    }
-    __syncthreads();
-    if (ty < 8 && np < N_packed) {
-        float total = 0.0f;
-        #pragma unroll
-        for (int w = 0; w < 8; ++w) total += smem[w][tx][ty];
-        const int col = np * 8 + ty;
-        Out[m * N + col] = __float2half(total * __half2float(__ldg(Scales + col)));
-    }
-}
+static torch::Tensor g_partial;
 
 torch::Tensor w4a16_cuda_forward(torch::Tensor x, torch::Tensor qweight, torch::Tensor scales) {
     TORCH_CHECK(x.is_cuda() && qweight.is_cuda() && scales.is_cuda(), "All tensors must be CUDA");
@@ -183,39 +144,32 @@ torch::Tensor w4a16_cuda_forward(torch::Tensor x, torch::Tensor qweight, torch::
     const int N_packed = qw_c.size(1);
     const int N = N_packed * 8;
 
+    // 16 N-blocks x 10 Split-K = 160 blocks (4.0 exact waves @ 100% occupancy on T4's 40 SMs).
+    const int split_k = (M <= 2) ? 10 : ((M <= 8) ? 4 : 2);
+    const int64_t need = static_cast<int64_t>(split_k) * M * N;
+    if (!g_partial.defined() || g_partial.device() != x_c.device() || g_partial.numel() < need) {
+        g_partial = torch::empty({need}, x_c.options().dtype(torch::kFloat32));
+    }
+
     auto out = torch::empty({M, N}, x_c.options());
     auto stream = at::cuda::getCurrentCUDAStream();
 
-    if ((N_packed % 4) == 0) {
-        const int N_vec4 = N_packed / 4;
-        const int split_k = (M <= 2) ? 10 : ((M <= 8) ? 4 : 2);
-        auto partial = torch::empty({split_k, M, N}, x_c.options().dtype(torch::kFloat32));
-        dim3 block(8, 16);
-        dim3 grid((N_vec4 + 7) / 8, split_k, M);
-        w4a16_splitk_uint4_kernel<<<grid, block, 0, stream>>>(
-            reinterpret_cast<const half*>(x_c.data_ptr<at::Half>()),
-            reinterpret_cast<const uint4*>(qw_c.data_ptr<int32_t>()),
-            partial.data_ptr<float>(),
-            M, K, N_vec4, N, split_k
-        );
-        dim3 rgrid((N + 127) / 128, M);
-        w4a16_reduce_kernel<<<rgrid, 128, 0, stream>>>(
-            partial.data_ptr<float>(),
-            reinterpret_cast<const half*>(s_c.data_ptr<at::Half>()),
-            reinterpret_cast<half*>(out.data_ptr<at::Half>()),
-            M, N, split_k
-        );
-    } else {
-        dim3 block(8, 32);
-        dim3 grid((N_packed + 7) / 8, M);
-        w4a16_gemv_scalar_kernel<<<grid, block, 0, stream>>>(
-            reinterpret_cast<const half*>(x_c.data_ptr<at::Half>()),
-            qw_c.data_ptr<int32_t>(),
-            reinterpret_cast<const half*>(s_c.data_ptr<at::Half>()),
-            reinterpret_cast<half*>(out.data_ptr<at::Half>()),
-            K, N_packed, N
-        );
-    }
+    dim3 block(32, 8);
+    dim3 grid((N_packed + 31) / 32, split_k, M);
+    w4a16_splitk_hfma2_kernel<<<grid, block, 0, stream>>>(
+        reinterpret_cast<const half*>(x_c.data_ptr<at::Half>()),
+        qw_c.data_ptr<int32_t>(),
+        g_partial.data_ptr<float>(),
+        M, K, N_packed, N, split_k
+    );
+
+    dim3 rgrid((N + 127) / 128, M);
+    w4a16_reduce_kernel<<<rgrid, 128, 0, stream>>>(
+        g_partial.data_ptr<float>(),
+        reinterpret_cast<const half*>(s_c.data_ptr<at::Half>()),
+        reinterpret_cast<half*>(out.data_ptr<at::Half>()),
+        M, N, split_k
+    );
     return out;
 }
 """
@@ -228,7 +182,7 @@ def _get_mod():
     global _MOD
     if _MOD is None:
         _MOD = load_inline(
-            name="w4a16_ptx_v2_ext",
+            name="w4a16_ptx_v3_ext",
             cpp_sources=CPP_SRC,
             cuda_sources=CUDA_SRC,
             functions=["w4a16_cuda_forward"],
