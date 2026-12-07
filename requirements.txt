@@ -1,3 +1,4 @@
 torch
 triton
+ninja
 google-genai>=2.34.0,<3
