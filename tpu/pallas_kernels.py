@@ -1,9 +1,10 @@
-"""JAX Pallas (Mosaic TPU) kernels and reference ops for RMSNorm, SwiGLU, and W4A16 GEMV."""
+"""Gen 2 JAX Pallas (Mosaic TPU) kernels: big VMEM DMA bursts, parallel semantics, hoisted W4A16."""
 
 from functools import partial
 import jax
 from jax import lax
 from jax.experimental import pallas as pl
+from jax.experimental.pallas import tpu as pltpu
 import jax.numpy as jnp
 
 
@@ -16,7 +17,7 @@ def _pad_to(x: jax.Array, mult_m: int, mult_n: int) -> tuple[jax.Array, int, int
     return x, m, n
 
 
-# --- 1. RMSNorm (bf16 I/O, fp32 accumulation, (8, 128)-aligned VMEM tiles) ---
+# --- 1. RMSNorm (bf16 I/O, fp32 accum, 2 MB VMEM tiles, zero reshape) ---
 
 def ref_rmsnorm(x: jax.Array, weight: jax.Array, eps: float = 1e-6) -> jax.Array:
     x_f32 = x.astype(jnp.float32)
@@ -31,20 +32,18 @@ def bytes_rmsnorm(x: jax.Array, weight: jax.Array, eps: float = 1e-6) -> int:
 @partial(jax.jit, static_argnames=("eps",))
 def pallas_rmsnorm(x: jax.Array, weight: jax.Array, eps: float = 1e-6) -> jax.Array:
     orig_m, orig_n = x.shape
-    bm = 128 if orig_m >= 128 else 8
+    bm = 128 if orig_m >= 128 else (64 if orig_m >= 64 else 8)
     x_pad, _, _ = _pad_to(x, bm, 128)
     m_pad, n_pad = x_pad.shape
     pn = n_pad - orig_n
     w_pad = jnp.pad(weight, (0, pn)) if pn else weight
-    w_2d = jnp.broadcast_to(w_pad[None, :], (8, n_pad))
+    w_2d = w_pad[None, :]  # (1, n_pad) — zero copy, matches overall array dim 0
 
     def _kernel(x_ref, w_ref, o_ref):
         xf = x_ref[...].astype(jnp.float32)
-        wf = w_ref[...].astype(jnp.float32)  # full (8, n_pad) tile — zero sub-8 slicing
+        wf = w_ref[...].astype(jnp.float32)
         var = jnp.sum(xf * xf, axis=-1, keepdims=True) * (1.0 / float(orig_n))
-        normed = xf * lax.rsqrt(var + eps)
-        out_f32 = (normed.reshape((bm // 8, 8, n_pad)) * wf[None, :, :]).reshape((bm, n_pad))
-        o_ref[...] = out_f32.astype(x_ref.dtype)
+        o_ref[...] = (xf * lax.rsqrt(var + eps) * wf).astype(x_ref.dtype)
 
     out = pl.pallas_call(
         _kernel,
@@ -52,14 +51,15 @@ def pallas_rmsnorm(x: jax.Array, weight: jax.Array, eps: float = 1e-6) -> jax.Ar
         grid=(m_pad // bm,),
         in_specs=[
             pl.BlockSpec(block_shape=(bm, n_pad), index_map=lambda i: (i, 0)),
-            pl.BlockSpec(block_shape=(8, n_pad), index_map=lambda i: (0, 0)),
+            pl.BlockSpec(block_shape=(1, n_pad), index_map=lambda i: (0, 0)),
         ],
         out_specs=pl.BlockSpec(block_shape=(bm, n_pad), index_map=lambda i: (i, 0)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel",)),
     )(x_pad, w_2d)
     return out[:orig_m, :orig_n]
 
 
-# --- 2. SwiGLU (bf16 I/O, fp32 compute, pipelined VMEM tiles) ---
+# --- 2. SwiGLU (bf16 I/O, fp32 compute, 512 KB pipelined VMEM tiles) ---
 
 def ref_swiglu(gate: jax.Array, up: jax.Array) -> jax.Array:
     g = gate.astype(jnp.float32)
@@ -75,7 +75,7 @@ def bytes_swiglu(gate: jax.Array, up: jax.Array) -> int:
 def pallas_swiglu(gate: jax.Array, up: jax.Array) -> jax.Array:
     orig_m, orig_n = gate.shape
     bm = 128 if orig_m >= 128 else 8
-    bn = 1024 if orig_n >= 1024 else 128
+    bn = 2048 if (orig_n >= 2048 and orig_n % 2048 == 0) else (1024 if orig_n >= 1024 else 128)
     g_pad, _, _ = _pad_to(gate, bm, bn)
     u_pad, _, _ = _pad_to(up, bm, bn)
     m_pad, n_pad = g_pad.shape
@@ -92,11 +92,12 @@ def pallas_swiglu(gate: jax.Array, up: jax.Array) -> jax.Array:
         grid=(m_pad // bm, n_pad // bn),
         in_specs=[spec, spec],
         out_specs=spec,
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel")),
     )(g_pad, u_pad)
     return out[:orig_m, :orig_n]
 
 
-# --- 3. W4A16 GEMV (uint32 8x4-bit weights, MXU dot + VMEM-resident accumulation) ---
+# --- 3. W4A16 GEMV (512 KB VMEM DMA bursts + MXU dot + algebraic -8.0 zero-point hoisting) ---
 
 def ref_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Array:
     k, n_packed = qweight.shape
@@ -124,8 +125,8 @@ def pallas_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Arr
     orig_n = orig_np * 8
 
     bm = 8 if orig_m <= 8 else 16
-    bk = 256
-    bnp = 128
+    bk = 512 if (orig_k >= 512 and orig_k % 512 == 0) else 256
+    bnp = 256 if (orig_np >= 256 and orig_np % 256 == 0) else 128
 
     x_pad, _, _ = _pad_to(x, bm, bk)
     qw_pad, _, _ = _pad_to(qweight, bk, bnp)
@@ -138,13 +139,15 @@ def pallas_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Arr
             o_ref[...] = jnp.zeros(o_ref.shape, dtype=jnp.float32)
 
         x_tile = x_ref[...]  # (bm, bk) bfloat16
-        qw = qw_ref[...]     # (bk, bnp) uint32
+        qw = qw_ref[...]     # (bk, bnp) uint32 (512 KB DMA burst @ 512x256, 16 pipeline steps)
+        # Hoist -8.0 zero-point subtraction out of all 8 nibble unpacks.
+        zp_bias = 8.0 * jnp.sum(x_tile.astype(jnp.float32), axis=1, keepdims=True)
         for j in range(8):
             u4 = (qw >> jnp.uint32(4 * j)) & jnp.uint32(0xF)
-            w_j = (u4.astype(jnp.float32) - 8.0).astype(jnp.bfloat16)
-            o_ref[j, :, :] = o_ref[j, :, :] + lax.dot(
-                x_tile, w_j, preferred_element_type=jnp.float32
-            )
+            # Integers 0..15 are exact in bfloat16; cast via f32 for guaranteed Mosaic lowering.
+            w_j = u4.astype(jnp.float32).astype(jnp.bfloat16)
+            dot_j = lax.dot(x_tile, w_j, preferred_element_type=jnp.float32)
+            o_ref[j, :, :] = o_ref[j, :, :] + (dot_j - zp_bias)
 
     out_raw = pl.pallas_call(
         _kernel,
@@ -155,6 +158,7 @@ def pallas_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Arr
             pl.BlockSpec(block_shape=(bk, bnp), index_map=lambda m_i, n_i, k_i: (k_i, n_i)),
         ],
         out_specs=pl.BlockSpec(block_shape=(8, bm, bnp), index_map=lambda m_i, n_i, k_i: (0, m_i, n_i)),
+        compiler_params=pltpu.CompilerParams(dimension_semantics=("parallel", "parallel", "arbitrary")),
     )(x_pad, qw_pad)
 
     out = jnp.transpose(out_raw, (1, 2, 0)).reshape(m_pad, np_pad * 8)[:orig_m, :orig_n]
