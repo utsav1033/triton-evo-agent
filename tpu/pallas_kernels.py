@@ -75,7 +75,7 @@ def bytes_swiglu(gate: jax.Array, up: jax.Array) -> int:
 def pallas_swiglu(gate: jax.Array, up: jax.Array) -> jax.Array:
     orig_m, orig_n = gate.shape
     bm = 128 if orig_m >= 128 else 8
-    bn = 2048 if (orig_n >= 2048 and orig_n % 2048 == 0) else (1024 if orig_n >= 1024 else 128)
+    bn = 1024 if (orig_n >= 1024 and orig_n % 1024 == 0) else 128
     g_pad, _, _ = _pad_to(gate, bm, bn)
     u_pad, _, _ = _pad_to(up, bm, bn)
     m_pad, n_pad = g_pad.shape
@@ -97,7 +97,7 @@ def pallas_swiglu(gate: jax.Array, up: jax.Array) -> jax.Array:
     return out[:orig_m, :orig_n]
 
 
-# --- 3. W4A16 GEMV (Gen 2 bk=512, bnp=256 VREG-safe accum + Gen 3 epilogue zero-point hoist) ---
+# --- 3. W4A16 GEMV (bk=1024, bnp=128 -> 8-VREG accum + native signed S32->F32 unpack) ---
 
 def ref_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Array:
     k, n_packed = qweight.shape
@@ -125,8 +125,8 @@ def pallas_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Arr
     orig_n = orig_np * 8
 
     bm = 8 if orig_m <= 8 else 16
-    bk = 512 if (orig_k >= 512 and orig_k % 512 == 0) else 256
-    bnp = 256 if (orig_np >= 256 and orig_np % 256 == 0) else 128
+    bk = 1024 if (orig_k >= 1024 and orig_k % 1024 == 0) else (512 if (orig_k >= 512 and orig_k % 512 == 0) else 256)
+    bnp = 128
 
     x_pad, _, _ = _pad_to(x, bm, bk)
     qw_pad, _, _ = _pad_to(qweight, bk, bnp)
@@ -139,10 +139,17 @@ def pallas_w4a16(x: jax.Array, qweight: jax.Array, scales: jax.Array) -> jax.Arr
             o_ref[...] = jnp.zeros(o_ref.shape, dtype=jnp.float32)
 
         x_tile = x_ref[...]  # (bm, bk) bfloat16
-        qw = qw_ref[...]     # (bk, bnp) uint32 (512 KB DMA burst, o_ref stays 64 KB in VREGs)
+        qw = qw_ref[...]     # (bk, 128) uint32 (512 KB DMA burst; o_ref only 32 KB = 8 VREGs)
+        mask = jnp.uint32(0xF)
         for j in range(8):
-            u4 = (qw >> jnp.uint32(4 * j)) & jnp.uint32(0xF)
-            w_j = u4.astype(jnp.float32).astype(jnp.bfloat16)
+            if j == 0:
+                u4 = qw & mask
+            elif j == 7:
+                u4 = qw >> jnp.uint32(28)
+            else:
+                u4 = (qw >> jnp.uint32(4 * j)) & mask
+            # Signed int32 -> float32 lowers to a single TPU V_CVT_S32_F32 (u4 in 0..15 >= 0).
+            w_j = u4.astype(jnp.int32).astype(jnp.float32).astype(jnp.bfloat16)
             o_ref[j, :, :] = o_ref[j, :, :] + lax.dot(
                 x_tile, w_j, preferred_element_type=jnp.float32
             )
