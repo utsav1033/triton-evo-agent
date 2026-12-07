@@ -75,21 +75,39 @@ def _make_w4a16(k, m, kk, n):
     return (x, qw, sc)
 
 
+import argparse
+
+
 def main() -> None:
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--scale", choices=("70b", "8b"), default="70b", help="70b saturates 819 GB/s TPU above Python's ~45us dispatch floor; 8b matches T4 shapes.")
+    args = ap.parse_args()
+
     prof = get_tpu_profile()
     bw_s = f"{prof.peak_hbm_bw_gbps:.0f} GB/s" if prof.peak_hbm_bw_gbps else "Unknown"
-    print(f"TPU: {prof.name} (x{prof.chip_count}) | MXU: {prof.mxu_dims} | VMEM: {prof.vmem_mb} MB | Peak HBM BW: {bw_s}\n")
-    print("| Op | Roofline | Eager JAX | `jax.jit` (XLA) | Custom Pallas | Speedup vs XLA | % Peak HBM BW | Status |")
-    print("|---|---:|---:|---:|---:|---:|---:|---|")
+    print(f"TPU: {prof.name} (x{prof.chip_count}) | MXU: {prof.mxu_dims} | VMEM: {prof.vmem_mb} MB | Peak HBM BW: {bw_s} | Scale: {args.scale}\n")
+    print("| Op | Shape | Roofline | Eager JAX | `jax.jit` (XLA) | Custom Pallas | Speedup vs XLA | % Peak HBM BW | Status |")
+    print("|---|---|---:|---:|---:|---:|---:|---:|---|")
 
     key = jax.random.PRNGKey(42)
+    if args.scale == "70b":
+        # Llama-3-70B class shapes: 117-176 MB/call -> 0.14-0.22 ms roofline >> ~0.045 ms Python dispatch floor.
+        b_rms, s_rms = _make_rmsnorm(key, 4096, 8192), "4096x8192"
+        b_swi, s_swi = _make_swiglu(key, 2048, 14336), "2048x14336"
+        b_w4, s_w4 = _make_w4a16(key, 1, 8192, 28672), "1x8192x28672"
+    else:
+        b_rms, s_rms = _make_rmsnorm(key, 1024, 4096), "1024x4096"
+        b_swi, s_swi = _make_swiglu(key, 256, 14336), "256x14336"
+        b_w4, s_w4 = _make_w4a16(key, 1, 4096, 4096), "1x4096x4096"
+
     suite = [
         (
             "rmsnorm",
+            s_rms,
             ref_rmsnorm,
             pallas_rmsnorm,
             bytes_rmsnorm,
-            _make_rmsnorm(key, 1024, 4096),
+            b_rms,
             [
                 ("smoke_16x4096", _make_rmsnorm(key, 16, 4096)),
                 ("decode_1x4096", _make_rmsnorm(key, 1, 4096)),
@@ -102,10 +120,11 @@ def main() -> None:
         ),
         (
             "swiglu",
+            s_swi,
             ref_swiglu,
             pallas_swiglu,
             bytes_swiglu,
-            _make_swiglu(key, 256, 14336),
+            b_swi,
             [
                 ("smoke_16x4096", _make_swiglu(key, 16, 4096)),
                 ("decode_1x14336", _make_swiglu(key, 1, 14336)),
@@ -117,10 +136,11 @@ def main() -> None:
         ),
         (
             "w4a16",
+            s_w4,
             ref_w4a16,
             pallas_w4a16,
             bytes_w4a16,
-            _make_w4a16(key, 1, 4096, 4096),
+            b_w4,
             [
                 ("smoke_1x1024x1024", _make_w4a16(key, 1, 1024, 1024)),
                 ("decode_1x4096x4096", _make_w4a16(key, 1, 4096, 4096)),
@@ -136,7 +156,7 @@ def main() -> None:
         ),
     ]
 
-    for name, ref_fn, pal_fn, bytes_fn, b_args, cases, rtol, atol in suite:
+    for name, shape_s, ref_fn, pal_fn, bytes_fn, b_args, cases, rtol, atol in suite:
         nbytes = bytes_fn(*b_args)
         floor = roofline_ms(nbytes, prof.peak_hbm_bw_gbps)
         floor_s = f"{floor:.4f} ms" if floor else "N/A"
@@ -145,14 +165,14 @@ def main() -> None:
         try:
             ok, msg, max_err = _check_all(pal_fn, ref_fn, cases, rtol, atol)
             if not ok:
-                print(f"| **{name}** | {floor_s} | {eager_ms:.4f} ms | {jit_ms:.4f} ms | FAIL | — | — | {msg} |")
+                print(f"| **{name}** | `{shape_s}` | {floor_s} | {eager_ms:.4f} ms | {jit_ms:.4f} ms | FAIL | — | — | {msg} |")
                 continue
             pal_ms = _bench_ms(pal_fn, b_args)
             gbps = achieved_bw_gbps(nbytes, pal_ms)
             pct = f"{100.0 * gbps / prof.peak_hbm_bw_gbps:.1f}%" if prof.peak_hbm_bw_gbps else "N/A"
-            print(f"| **{name}** | {floor_s} | {eager_ms:.4f} ms | {jit_ms:.4f} ms | **{pal_ms:.4f} ms** | **{jit_ms / pal_ms:.2f}x** | **{pct}** ({gbps:.1f} GB/s) | PASS (err={max_err:.2e}) |")
+            print(f"| **{name}** | `{shape_s}` | {floor_s} | {eager_ms:.4f} ms | {jit_ms:.4f} ms | **{pal_ms:.4f} ms** | **{jit_ms / pal_ms:.2f}x** | **{pct}** ({gbps:.1f} GB/s) | PASS (err={max_err:.2e}) |")
         except Exception as exc:
-            print(f"| **{name}** | {floor_s} | {eager_ms:.4f} ms | {jit_ms:.4f} ms | ERR | — | — | {str(exc).splitlines()[0][:90]} |")
+            print(f"| **{name}** | `{shape_s}` | {floor_s} | {eager_ms:.4f} ms | {jit_ms:.4f} ms | ERR | — | — | {str(exc).splitlines()[0][:90]} |")
 
 
 if __name__ == "__main__":
