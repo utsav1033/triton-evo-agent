@@ -37,8 +37,8 @@ python evolve.py --op w4a16   --gens 5 --cands 2
 
 | Op | Eager PyTorch | `torch.compile` | Evolved Triton | % Peak HBM BW |
 |---|---:|---:|---:|---:|
-| **RMSNorm** (`1024×4096`, fp16) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| **SwiGLU** (`256×14336`, fp16) | _TBD_ | _TBD_ | _TBD_ | _TBD_ |
-| **W4A16 GEMV** (`1×4096×4096`, w4a16) | _TBD_ | _TBD_ | _TBD_ *(v1: 0.0559 ms)* | _TBD_ *(v1: 47.0%)* |
+| **RMSNorm** (`1024×4096`, fp16) | 0.7476 ms | 0.0745 ms | **0.0738 ms** *(10.1× vs Eager)* | **71.1%** *(227.6 GB/s)* |
+| **SwiGLU** (`256×14336`, fp16) | 0.6152 ms | 0.0910 ms | **0.0908 ms** *(6.8× vs Eager)* | **75.8%** *(242.5 GB/s)* |
+| **W4A16 GEMV** (`1×4096×4096`, w4a16) | 2.9719 ms | 0.6566 ms | **0.0546 ms** *(54.4× vs Eager, 12.0× vs compile)* | **48.2%** *(154.2 GB/s)* |
 
-*(Run the 3 `evolve.py` commands on Colab T4 and populate this table from `results.tsv`.)*
+*(All 3 winning kernels in `winners/` pass all 5 stages of `verify.py` and reproduce via `python bench_all.py`.)*
