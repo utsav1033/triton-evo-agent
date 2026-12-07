@@ -1,37 +1,34 @@
-# Silicon-Aware LLM Decode Kernel Harness (v2)
+# Silicon-Agnostic LLM Decode Kernel Harness
 
-A minimal, silicon-aware Level 4 evolutionary harness that auto-profiles the active CUDA GPU, computes each op's theoretical HBM bandwidth roofline, runs untrusted kernels behind a 5-stage anti-cheat subprocess wall, tracks disk memory in `PROGRESS_<op>.md`, and evolves custom **OpenAI Triton** kernels for the 3 core memory-bound LLM decode ops: **`RMSNorm`**, **`SwiGLU`**, and **`W4A16 GEMV`**.
+A minimal, **silicon-agnostic** Level 4 evolutionary kernel harness targeting any inference accelerator (**NVIDIA GPUs via OpenAI Triton**, **Google Cloud TPUs via JAX Pallas**, or **any custom inference ASIC** via a 2-step backend plugin).
+
+`evolve.py` never imports `torch`, `triton`, or `jax` — it auto-detects the active chip, measures baselines and verifies untrusted candidates behind an isolated subprocess wall (so single-client drivers like TPU `libtpu`/PJRT never lock), auto-calibrates problem sizes above the chip's host dispatch floor, classifies hardware bottlenecks (`HBM_WALL`, `COMPUTE_OR_SPILL_BOUND`, `DISPATCH_BOUND`, `LOWERING_CONSTRAINT`), and persists silicon-scoped disk memory (`PROGRESS_<op>_<chip>.md`).
 
 ## Repo Layout
 
-- `LOOP.md` — Levels 1–4 harness & loop contract (walls, `GREEN` check, `EXPECTED/SAW/DEAD ENDS` feedback, hard exits).
-- `hw_profile.py` — Queries `torch.cuda.get_device_properties(0)`, maps known GPUs (`T4`, `L4`, `A100`, `H100`, `RTX PRO 6000 / G4`, `RTX 4090`) to peak HBM/GDDR bandwidth, and formats the roofline prompt block.
-- `verify.py` — 5-stage anti-cheat verification gate + isolated `--bench --json` subprocess runner (static AST/regex fallback blocker, smoke metadata/accuracy, multi-shape sweep incl. non-pow2 dims, numerical stability edge cases, determinism + no input mutation).
-- `ops/` — Ground-truth PyTorch references (`float32` accumulation), minimum HBM byte calculators, and test suites:
-  - `ops/rmsnorm.py`
-  - `ops/swiglu.py`
-  - `ops/w4a16.py`
-- `evolve.py` — CLI Level 4 evolutionary loop using `google-genai`, persistent `PROGRESS_<op>.md` disk memory (auto-resumes after Colab disconnects), isolated `verify.py` subprocess execution, winners in `winners/winning_<op>.py`, and full logs in `results.tsv`.
+- `LOOP.md` — Levels 1–4 harness contract (subprocess wall, `EXPECTED / SAW / DIAGNOSIS / DEAD ENDS`, hard exits).
+- `silicon.py` — Silicon-agnostic backend registry (`BACKENDS`), zero-SDK hardware detection, subprocess wall, and roofline bottleneck diagnoser. **To add a custom inference chip:** add `verify_<chip>.py` emitting `BASELINE_JSON` + `VERIFY_JSON`, and register 1 `SiliconTarget` entry.
+- `evolve.py` — Pure-Python silicon-agnostic evolutionary loop (`--op`, `--backend auto|triton_gpu|pallas_tpu`, `--scale auto|70b|8b`).
+- **NVIDIA GPU backend (`triton_gpu`):** `hw_profile.py`, `verify.py`, `ops/{rmsnorm,swiglu,w4a16}.py`, `bench_all.py`, `winners/winning_*.py`.
+- **Google TPU backend (`pallas_tpu`):** `tpu/hw_profile_tpu.py`, `tpu/verify_tpu.py`, `tpu/pallas_kernels.py`, `tpu/bench_tpu.py`, `winners/pallas_tpu/winning_*.py`.
 
-## Quickstart (Google Colab T4 / L4 / A100 / G4 or any CUDA GPU)
+## Quickstart (Works Identically on NVIDIA GPU or Google Cloud TPU)
 
 ```bash
 git clone https://github.com/utsav1033/triton-evo-agent.git
 cd triton-evo-agent
-pip install -q -U "google-genai>=2.34.0,<3"   # pins <3 to avoid Colab google-adk/auth conflicts
+pip install -q -U "google-genai>=2.34.0,<3"
 
+# Verify & benchmark all winners on active silicon:
+python bench_all.py          # NVIDIA GPU (Triton + CUDA/PTX)
+python tpu/bench_tpu.py      # Google Cloud TPU (JAX Pallas)
+
+# Run autonomous silicon-agnostic evolution (auto-detects GPU vs TPU):
 export GEMINI_API_KEY="your_api_key_here"
-
-# Check detected silicon & roofline
-python hw_profile.py
-
-# Evolve kernels (auto-resumes from PROGRESS_<op>.md; pass --fresh to reset)
-python evolve.py --op rmsnorm --gens 3 --cands 2
-python evolve.py --op swiglu  --gens 3 --cands 2
-python evolve.py --op w4a16   --gens 5 --cands 2
+python evolve.py --op w4a16 --gens 3 --cands 2
 ```
 
-> **Tip:** To polish a winning kernel with a heavier model, pass `--seed winners/winning_w4a16.py --model gemini-4-neon`. For Vertex AI Express Mode keys (`AQ.`), add `--vertexai` (or `export GOOGLE_GENAI_USE_VERTEXAI=true`).
+> **Tip:** Pass `--backend triton_gpu` or `--backend pallas_tpu` to override auto-detection, `--seed winners/pallas_tpu/winning_w4a16.py` to polish an existing winner, or `--vertexai` for Vertex AI Express Mode keys.
 
 ## Cross-Silicon Benchmark Summary
 

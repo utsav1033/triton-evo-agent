@@ -181,14 +181,58 @@ def verify_kernel(
     return VerifyResult(True, None, "All 5 verification stages passed.", max_abs_err=max_err, latency_ms=latency_ms)
 
 
+def baseline_info(op_name: str, device: str = "cuda") -> dict:
+    """Profile active CUDA GPU and measure eager + torch.compile baselines in-subprocess."""
+    import torch
+    import triton
+    from hw_profile import format_hw_prompt, get_gpu_profile, roofline_ms
+
+    op = get_op(op_name)
+    prof = get_gpu_profile(0)
+    b_args, b_kwargs = op.bench_inputs(device=device, dtype=op.DEFAULT_DTYPE)
+    nbytes = op.total_bytes(*b_args, **b_kwargs)
+    floor = roofline_ms(nbytes, prof.peak_hbm_bw_gbps)
+    eager_ms = float(triton.testing.do_bench(lambda: op.reference(*b_args, **b_kwargs)))
+    compile_ms = None
+    try:
+        compiled = torch.compile(op.reference)
+        compiled(*b_args, **b_kwargs)
+        torch.cuda.synchronize()
+        compile_ms = float(triton.testing.do_bench(lambda: compiled(*b_args, **b_kwargs)))
+    except Exception:
+        pass
+    chip_slug = re.sub(r"[^a-z0-9]+", "_", prof.name.lower()).strip("_")
+    return {
+        "backend": "triton_gpu",
+        "chip_name": f"{prof.name} ({prof.arch})",
+        "chip_slug": chip_slug,
+        "peak_hbm_bw_gbps": prof.peak_hbm_bw_gbps,
+        "nbytes": nbytes,
+        "roofline_ms": floor,
+        "eager_ms": eager_ms,
+        "compiler_ms": compile_ms,
+        "compiler_name": "torch.compile",
+        "dispatch_ms": 0.005,
+        "scale": "default",
+        "hw_block": format_hw_prompt(prof, op.OP_NAME, nbytes),
+        "signature_doc": op.SIGNATURE_DOC,
+    }
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description="Verify a candidate Triton kernel.")
     parser.add_argument("--op", required=True, help="Target op name (rmsnorm, swiglu, w4a16)")
-    parser.add_argument("--kernel", required=True, help="Path to candidate kernel .py file")
+    parser.add_argument("--kernel", default=None, help="Path to candidate kernel .py file")
     parser.add_argument("--device", default="cuda", help="Target device (default: cuda)")
     parser.add_argument("--bench", action="store_true", help="Also run triton.testing.do_bench")
     parser.add_argument("--json", action="store_true", help="Emit machine-readable VERIFY_JSON line")
+    parser.add_argument("--baseline-json", action="store_true", help="Profile GPU + baselines and emit BASELINE_JSON")
     cli = parser.parse_args()
+    if cli.baseline_json:
+        print(f"BASELINE_JSON:{json.dumps(baseline_info(cli.op, cli.device))}")
+        raise SystemExit(0)
+    if not cli.kernel:
+        parser.error("--kernel is required unless --baseline-json is set")
     res = verify_kernel(cli.kernel, cli.op, cli.device, bench=cli.bench)
     print(f"VERIFY_JSON:{json.dumps(asdict(res))}" if cli.json else res)
     raise SystemExit(0 if res.passed else 1)
